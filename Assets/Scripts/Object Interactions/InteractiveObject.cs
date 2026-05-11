@@ -168,6 +168,51 @@ public class InteractiveObject : MonoBehaviour
     {
         if (interactableMask.value == 0)
             interactableMask = LayerMask.GetMask("Interactable");
+
+        // Auto-fix the #1 cause of "I added the script but the object doesn't
+        // glow / can't be clicked": imported 3D models (FBX / GLB / Meshy
+        // assets) arrive with their colliders on the Default layer. The
+        // controller raycast in InteractionManagerNearFar is filtered by the
+        // Interactable layer mask, so a Default-layer collider is silently
+        // invisible to it — the script is there, the collider is there, but
+        // the ray never hits. We migrate any Default-layer collider on this
+        // object or its children onto Interactable; layers the designer has
+        // deliberately set to something custom are left alone.
+        EnsureInteractableLayerOnColliders();
+    }
+
+    void EnsureInteractableLayerOnColliders()
+    {
+        int interactableLayer = LayerMask.NameToLayer("Interactable");
+        if (interactableLayer < 0)
+        {
+            Debug.LogWarning($"[InteractiveObject] '{name}' — 'Interactable' layer is missing from Project Settings → Tags and Layers. Skipping auto-fix; the controller raycast won't ever match.");
+            return;
+        }
+
+        int defaultLayer = LayerMask.NameToLayer("Default");
+        Collider[] colliders = GetComponentsInChildren<Collider>(includeInactive: true);
+        if (colliders == null || colliders.Length == 0)
+        {
+            Debug.LogWarning($"[InteractiveObject] '{name}' — no Collider found on this object or any child. The pointer raycast can never hit it. Add a Box/Mesh/Sphere Collider in the Inspector.");
+            return;
+        }
+
+        int fixedCount = 0;
+        foreach (var col in colliders)
+        {
+            if (col == null) continue;
+            // Only migrate colliders still sitting on Default. If a designer
+            // has put a child on a deliberate custom layer, respect that.
+            if (col.gameObject.layer == defaultLayer)
+            {
+                col.gameObject.layer = interactableLayer;
+                fixedCount++;
+            }
+        }
+
+        if (fixedCount > 0)
+            Debug.Log($"[InteractiveObject] '{name}' — auto-moved {fixedCount} collider(s) from Default → Interactable layer. To make the fix permanent in the scene/prefab, set the layer in the Inspector.");
     }
 
     void Update()
@@ -205,7 +250,7 @@ public class InteractiveObject : MonoBehaviour
                     lookTimer += Time.deltaTime;
                     if (lookTimer >= autoExamineDelay)
                     {
-                        ExamineObjectAsync();
+                        ExamineObject();
                         lookTimer = 0f;
                     }
                 }
@@ -282,93 +327,112 @@ public class InteractiveObject : MonoBehaviour
 
     public void SetHighlight(bool highlight)
     {
-        HighlightObject(highlight);
+        // Aim-based highlight driven by InteractionManagerNearFar. Intentionally
+        // only changes the material so we don't activate highlightEffect here —
+        // that GameObject may carry a collider on the Interactable layer which
+        // would block the next frame's raycast and make the object un-clickable.
+        // Distance-based highlightEffect toggling still runs in Update() as a
+        // separate proximity indicator.
+        if (isHighlighted == highlight) return;
+        isHighlighted = highlight;
+
+        if (objectMaterial != null)
+        {
+            if (highlight)
+            {
+                objectMaterial.color = highlightColor;
+                objectMaterial.SetColor("_EmissionColor", highlightColor * glowIntensity);
+            }
+            else
+            {
+                objectMaterial.color = originalColor;
+                objectMaterial.SetColor("_EmissionColor", Color.black);
+            }
+        }
+
         ShowInteractionPrompt(highlight);
     }
 
     public void TriggerExamination()
     {
+        Debug.Log($"[InteractiveObject] TriggerExamination called on {gameObject.name}");
         if (Time.time - lastExaminationTime < examinationCooldown)
         {
             Debug.Log($"[InteractiveObject] Debounced: {gameObject.name} (cooldown {examinationCooldown}s)");
             return;
         }
         lastExaminationTime = Time.time;
-        ExamineObjectAsync();
+        ExamineObject();
     }
 
     /// <summary>
-    /// Called when player examines the object
+    /// Called when player examines the object.
+    /// Callback-based (not async/await) to match HiddenCard's proven pattern —
+    /// fire-and-forget awaits were silently hanging on localization resolution,
+    /// which is why objects stopped opening their info panels while cards worked.
     /// </summary>
-    async Task ExamineObjectAsync()
+    void ExamineObject()
     {
-        Debug.Log($"Examining object...");
+        Debug.Log($"[InteractiveObject] Examining {gameObject.name}...");
 
-        // Play sound
         if (audioSource != null && examinationSound != null)
         {
             audioSource.PlayOneShot(examinationSound);
         }
 
-        // Get localized title
-        var titleTask = objectTitle.GetLocalizedStringAsync();
-        await titleTask.Task;
-        string localizedTitle = titleTask.Result;
-        currentLocalizedTitle = localizedTitle;
-
-        // Start tracking
-        if (trackInteractionTime && !currentlyExamining)
+        var titleOperation = objectTitle.GetLocalizedStringAsync();
+        titleOperation.Completed += (op) =>
         {
-            StartInteractionTracking(localizedTitle);
-        }
+            string localizedTitle = op.Result;
+            currentLocalizedTitle = localizedTitle;
 
-        // Track object view for curiosity detection
-        CuriosityIntegration curiosity = GetComponent<CuriosityIntegration>();
-        if (curiosity != null)
-        {
-            curiosity.OnObjectExamined();
-        }
-
-        // Use LLM to generate adaptive content
-        // Content length is now determined by closed-loop engagement (including reading behavior)
-        if (LLMAdaptiveContentManager.Instance != null)
-        {
-            // Show loading panel first - ✅ NOW PASSES objectId
-            if (ObjectInfoUI.Instance != null)
+            if (trackInteractionTime && !currentlyExamining)
             {
-                ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, "Loading...", objectImage);
+                StartInteractionTracking(localizedTitle);
             }
 
-            // Get LLM-generated content with OBJECT type
-            LLMAdaptiveContentManager.Instance.GetAdaptiveContent(
-                gameObject.name,
-                localizedTitle,
-                ContentType.Object,
-                (generatedContent) =>
+            CuriosityIntegration curiosity = GetComponent<CuriosityIntegration>();
+            if (curiosity != null)
+            {
+                curiosity.OnObjectExamined();
+            }
+
+            if (LLMAdaptiveContentManager.Instance != null)
+            {
+                if (ObjectInfoUI.Instance != null)
                 {
-                    // Content generated! Update UI - ✅ PASSES objectId
+                    ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, "Loading...", objectImage);
+                }
+
+                LLMAdaptiveContentManager.Instance.GetAdaptiveContent(
+                    gameObject.name,
+                    localizedTitle,
+                    ContentType.Object,
+                    (generatedContent) =>
+                    {
+                        if (ObjectInfoUI.Instance != null)
+                        {
+                            ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, generatedContent, objectImage);
+                        }
+
+                        Debug.Log($"[InteractiveObject] Displayed adaptive content for {localizedTitle}");
+                    }
+                );
+            }
+            else
+            {
+                var descOperation = objectDescription.GetLocalizedStringAsync();
+                descOperation.Completed += (descOp) =>
+                {
+                    string localizedDescription = descOp.Result;
+
                     if (ObjectInfoUI.Instance != null)
                     {
-                        ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, generatedContent, objectImage);
+                        ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, localizedDescription, objectImage);
                     }
-
-                    Debug.Log($"[InteractiveObject] Displayed adaptive content for {localizedTitle}");
-                }
-            );
-        }
-        else
-        {
-            // Fallback to localized description
-            var descTask = objectDescription.GetLocalizedStringAsync();
-            await descTask.Task;
-            string localizedDescription = descTask.Result;
-
-            if (ObjectInfoUI.Instance != null)
-            {
-                // ✅ PASSES objectId for tracking even in fallback
-                ObjectInfoUI.Instance.ShowObjectInfo(gameObject.name, localizedTitle, localizedDescription, objectImage);
+                };
             }
-        }
+        };
     }
 
     void ShowInteractionPrompt(bool show)

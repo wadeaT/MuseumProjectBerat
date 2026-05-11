@@ -6,6 +6,7 @@ TagManager:
   tags:
   - DefaultToggle
   - CinemachineTarget
+  - Interactable
   layers:
   - Default
   - TransparentFX

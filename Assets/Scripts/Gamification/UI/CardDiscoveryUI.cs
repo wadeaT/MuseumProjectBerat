@@ -35,6 +35,11 @@ public class CardDiscoveryUI : MonoBehaviour
     public float fadeInDuration = 0.5f;
     public float fadeOutDuration = 0.3f;
 
+    [Tooltip("Panel starts at this scale and eases up to 1.0 while fading in — set 1.0 to disable the pop-in.")]
+    [Range(0.5f, 1f)] public float startScale = 0.9f;
+    [Tooltip("Child RectTransform that gets scaled for the pop-in. Leave empty to scale discoveryPanel itself.")]
+    public Transform scaleTarget;
+
     [Header("Background Dimming")]
     public UnityEngine.UI.Image backgroundDim;
     public Color dimColor = new Color(0, 0, 0, 0.7f);
@@ -52,8 +57,17 @@ public class CardDiscoveryUI : MonoBehaviour
     // Events for tracking
     public event Action<string, float, bool> OnCardClosed; // (cardId, duration, wasLikelyRead)
 
+    // Fires the moment the card panel finishes its fade-in. Subscribers
+    // (e.g. AgentAttentionDirector follow-through tracking) need the OPEN
+    // event because a participant may still be reading when a 15s window
+    // ends — close-only tracking miscounts that as "did not open".
+    public event Action<string, string> OnCardOpened; // (cardId, title)
+
     private CanvasGroup panelCanvasGroup;
     private bool isShowing = false;
+    // Tracks an in-flight CloseDiscoveryRoutine so a rapid re-open during fade-out
+    // can cancel it instead of getting silently eaten by the close completing.
+    private Coroutine closeRoutine;
 
     // Reading time tracking
     private float showStartTime = 0f;
@@ -88,6 +102,10 @@ public class CardDiscoveryUI : MonoBehaviour
         {
             continueButton.onClick.AddListener(CloseDiscovery);
         }
+
+        // Default the scale target to the panel itself if the user didn't assign one.
+        if (scaleTarget == null && discoveryPanel != null)
+            scaleTarget = discoveryPanel.transform;
     }
 
     void Start()
@@ -116,6 +134,16 @@ public class CardDiscoveryUI : MonoBehaviour
     /// </summary>
     public void ShowCardDiscovery(string cardId, string title, string description)
     {
+        // ✨ Responsiveness: if a previous close is mid-fade, abort it. The close events
+        // (ReportReadingEvent, OnCardClosed, RegisterActiveContentClose) already fired at
+        // the start of CloseDiscoveryRoutine, so cancelling here is safe — it lets the
+        // new open take over without waiting for the fade-out to finish.
+        if (closeRoutine != null)
+        {
+            StopCoroutine(closeRoutine);
+            closeRoutine = null;
+        }
+
         // If already showing, update the text
         if (isShowing)
         {
@@ -177,13 +205,13 @@ public class CardDiscoveryUI : MonoBehaviour
 
         discoveryPanel.SetActive(true);
 
-        if (panelCanvasGroup != null)
-        {
-            panelCanvasGroup.alpha = 0f;
-        }
+        // Fade in from whatever alpha we're currently at — usually 0, but on a
+        // cancelled-close re-open it might be mid-fade, in which case continuing from
+        // there gives a smooth crossfade instead of a snap.
+        float startAlpha = panelCanvasGroup != null ? panelCanvasGroup.alpha : 0f;
 
         // Fade in
-        yield return StartCoroutine(FadePanel(0f, 1f, fadeInDuration));
+        yield return StartCoroutine(FadePanel(startAlpha, 1f, fadeInDuration));
 
         // Also fade in background
         if (backgroundDim != null)
@@ -195,13 +223,19 @@ public class CardDiscoveryUI : MonoBehaviour
         {
             Debug.Log($"📜 [CardDiscoveryUI] Panel opened: '{title}' ({currentWordCount} words, est. {estimatedReadTime:F1}s read time)");
         }
+
+        // Notify subscribers that the card is fully visible. Critical for the
+        // AgentAttentionDirector's follow-through metric — see OnCardOpened
+        // declaration for the full rationale.
+        OnCardOpened?.Invoke(currentCardId, currentCardTitle);
     }
 
     public void CloseDiscovery()
     {
         if (!isShowing) return;
 
-        StartCoroutine(CloseDiscoveryRoutine());
+        // Track the routine so ShowCardDiscovery() can cancel it if a re-open lands during fade-out.
+        closeRoutine = StartCoroutine(CloseDiscoveryRoutine());
     }
 
     IEnumerator CloseDiscoveryRoutine()
@@ -225,7 +259,26 @@ public class CardDiscoveryUI : MonoBehaviour
         // Fire event for external tracking
         OnCardClosed?.Invoke(currentCardId, viewDuration, wasLikelyRead);
 
-        // Fade out panel
+        // ✅ Pair with RegisterActiveContentOpen() called from InteractionManagerNearFar
+        // when the card was collected. Without this the classifier kept reading "user is
+        // still inside a panel" for the rest of the session — same root cause as the
+        // ObjectInfoUI bug, just on the card path.
+        if (EngagementClassifier.Instance != null)
+        {
+            EngagementClassifier.Instance.RegisterActiveContentClose(currentCardId);
+        }
+
+        // ✨ Mark logically closed NOW (before the fade) so a re-open during the fade
+        // window goes through the fresh-open path instead of the in-place text swap
+        // (which would otherwise fire a duplicate reading event for content already reported).
+        isShowing = false;
+        currentCardId = "";
+        currentCardTitle = "";
+        currentContent = "";
+        currentWordCount = 0;
+        estimatedReadTime = 0f;
+
+        // Fade out panel (visual only — logical state already reset above)
         yield return StartCoroutine(FadePanel(1f, 0f, fadeOutDuration));
 
         // Fade out background
@@ -235,21 +288,20 @@ public class CardDiscoveryUI : MonoBehaviour
             backgroundDim.gameObject.SetActive(false);
         }
 
-        discoveryPanel.SetActive(false);
-        isShowing = false;
-
-        // Reset tracking variables
-        currentCardId = "";
-        currentCardTitle = "";
-        currentContent = "";
-        currentWordCount = 0;
-        estimatedReadTime = 0f;
+        if (discoveryPanel != null) discoveryPanel.SetActive(false);
+        closeRoutine = null;
     }
 
     IEnumerator FadePanel(float startAlpha, float endAlpha, float duration)
     {
         if (panelCanvasGroup == null)
             yield break;
+
+        // Drive scale in lockstep with alpha: alpha 0 → startScale, alpha 1 → 1.0.
+        float s0 = Mathf.Lerp(startScale, 1f, startAlpha);
+        float s1 = Mathf.Lerp(startScale, 1f, endAlpha);
+        if (scaleTarget != null)
+            scaleTarget.localScale = new Vector3(s0, s0, s0);
 
         float elapsed = 0f;
 
@@ -259,10 +311,17 @@ public class CardDiscoveryUI : MonoBehaviour
             float t = elapsed / duration;
             t = Mathf.SmoothStep(0f, 1f, t);
             panelCanvasGroup.alpha = Mathf.Lerp(startAlpha, endAlpha, t);
+            if (scaleTarget != null)
+            {
+                float s = Mathf.Lerp(s0, s1, t);
+                scaleTarget.localScale = new Vector3(s, s, s);
+            }
             yield return null;
         }
 
         panelCanvasGroup.alpha = endAlpha;
+        if (scaleTarget != null)
+            scaleTarget.localScale = new Vector3(s1, s1, s1);
     }
 
     IEnumerator FadeBackground(float startAlpha, float endAlpha, float duration)

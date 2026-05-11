@@ -1108,19 +1108,36 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::HiddenCard
   cardID: balcony_card_02
-  cardTitle: Threads of Tradition
-  cardDescription: "The carpets and rugs you see here were not mere decoration\u2014they
-    represented a family's wealth and a woman's skill. Berat was famous for its textile
-    crafts, with patterns passed down through generations. Each geometric motif held
-    meaning: diamonds symbolized protection, while birds represented freedom and
-    messengers between worlds."
+  roomID: balcony
+  cardTitle:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
+  cardDescription:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
   detectionRadius: 3
   requiresDirectLook: 1
   interactionKey: 101
+  autoCollectDelay: 0
   hintEffect: {fileID: 0}
   idleColor: {r: 1, g: 0.6, b: 0.2, a: 1}
   activeColor: {r: 1, g: 0.8, b: 0, a: 1}
   discoverySound: {fileID: 0}
+  references:
+    version: 2
+    RefIds: []
 --- !u!1 &875018859127630855
 GameObject:
   m_ObjectHideFlags: 0
@@ -5829,6 +5846,7 @@ MonoBehaviour:
   badgeIcon: {fileID: 7520543592387453924}
   badgeNameText: {fileID: 1940644603506648384}
   badgeDescriptionText: {fileID: 3659548846829402466}
+  badgeIcons: []
   slideInDuration: 0.6
   displayDuration: 4
   slideOutDuration: 4
@@ -8988,6 +9006,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 3ce886844885c0347923c1a1a8287875, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::BadgeManager
+  badgeTableName: FullMuseum
   showDebugMessages: 1
   useFirebase: 1
 --- !u!1 &6787239825005196289
@@ -10050,19 +10069,36 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::HiddenCard
   cardID: balcony_card_01
-  cardTitle: The Heart of the Home
-  cardDescription: "This balcony, called a '\xE7ardak' in Albanian, was the social
-    center of traditional Berat homes. Families gathered here for meals, women wove
-    textiles, and honored guests were welcomed with coffee and raki. The wooden railings
-    allowed residents to observe street life below while maintaining privacy\u2014a
-    clever feature of Ottoman-era architecture."
+  roomID: balcony
+  cardTitle:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
+  cardDescription:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
   detectionRadius: 3
   requiresDirectLook: 1
   interactionKey: 101
+  autoCollectDelay: 0
   hintEffect: {fileID: 0}
   idleColor: {r: 1, g: 0.6, b: 0.2, a: 1}
   activeColor: {r: 1, g: 0.8, b: 0, a: 1}
   discoverySound: {fileID: 0}
+  references:
+    version: 2
+    RefIds: []
 --- !u!1 &7483074003429217784
 GameObject:
   m_ObjectHideFlags: 0
@@ -10989,19 +11025,36 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::HiddenCard
   cardID: balcony_card_03
-  cardTitle: Between Worlds
-  cardDescription: "Notice how this balcony connects every room? Traditional Berat
-    homes were designed with the \xE7ardak as the axis\u2014symbolically linking
-    private family life with community obligations. From this very spot, you could
-    reach the kitchen, the guest room (oda e mikut), and the women's quarters. The
-    house itself was a miniature model of social harmony."
+  roomID: balcony
+  cardTitle:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
+  cardDescription:
+    m_TableReference:
+      m_TableCollectionName: 
+    m_TableEntryReference:
+      m_KeyId: 0
+      m_Key: 
+    m_FallbackState: 0
+    m_WaitForCompletion: 0
+    m_LocalVariables: []
   detectionRadius: 3
   requiresDirectLook: 1
   interactionKey: 101
+  autoCollectDelay: 0
   hintEffect: {fileID: 0}
   idleColor: {r: 1, g: 0.6, b: 0.2, a: 1}
   activeColor: {r: 1, g: 0.8, b: 0, a: 1}
   discoverySound: {fileID: 0}
+  references:
+    version: 2
+    RefIds: []
 --- !u!1 &7941052992484338942
 GameObject:
   m_ObjectHideFlags: 0

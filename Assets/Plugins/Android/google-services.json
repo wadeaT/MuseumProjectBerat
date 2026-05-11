@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "879060655058",
+    "project_id": "iui-2026-vr-research",
+    "storage_bucket": "iui-2026-vr-research.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:879060655058:android:d84691f4ffe4009ce7460b",
+        "android_client_info": {
+          "package_name": "com.YourName.IUIResearch2026"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAcykBkCm-gaZtbrAfacBLoX4T9xNKivXc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

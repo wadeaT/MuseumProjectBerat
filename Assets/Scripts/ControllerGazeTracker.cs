@@ -43,15 +43,34 @@ public class ControllerGazeTracker : MonoBehaviour
     [Tooltip("Grace period before resetting target (prevents flicker)")]
     public float gazeResetGracePeriod = 0.3f;
 
+    [Header("Content-Only Filtering (thesis: separates VR novelty gaze from content gaze)")]
+    [Tooltip("Seconds of hits on non-content (walls, agent, decorations) before dwell begins to decay. Brief crossings don't reset the episode.")]
+    public float nonContentGracePeriod = 0.5f;
+
+    [Tooltip("Dwell-decay multiplier when hitting non-content: 2 means 1s on a wall burns 2s of accumulated content dwell.")]
+    public float nonContentDecayMultiplier = 2f;
+
     [Header("Debug")]
     public bool showDebugLogs = true;
     public bool showDebugRay = true;
 
-    // Current state
+    // Current state — RAW
+    //   currentTarget is the literal name of whatever the laser is pointing at
+    //   (walls, the agent, decorations, artifacts — all of it). Kept unfiltered
+    //   so external consumers that need a raw signal (e.g. MuseumAgentController's
+    //   "is the player looking at me" detection) continue to work.
     private string currentTarget = "";
-    private string lastTarget = "";
+
+    // Current state — CONTENT
+    //   currentContentTarget is set only when the raycast hits an InteractiveObject
+    //   or HiddenCard. This is what drives currentDwellTime / the engagement
+    //   signal. When the laser is on non-content, currentContentTarget is "" and
+    //   dwell no longer accumulates (and decays after a short grace period).
+    private string currentContentTarget = "";
+    private string lastContentTarget = "";
     private float currentDwellTime = 0f;
     private float timeSinceLastHit = 0f;
+    private float timeOnNonContent = 0f;
     private float totalGazeDuration = 0f;
 
     // Statistics
@@ -88,10 +107,14 @@ public class ControllerGazeTracker : MonoBehaviour
             leftControllerTransform = FindControllerTransform("Left");
         }
 
-        // Setup layer mask
+        // Setup layer mask.
+        // CHANGED (thesis): removed "Default" from the default mask. Including
+        // the Default layer meant the raycast could hit walls, floors, and
+        // generic props — accumulating dwell on non-informative surfaces.
+        // Only the Interactable layer contributes to engagement gaze now.
         if (gazeLayerMask.value == 0)
         {
-            gazeLayerMask = LayerMask.GetMask("Interactable", "Default");
+            gazeLayerMask = LayerMask.GetMask("Interactable");
         }
 
         if (showDebugLogs)
@@ -185,7 +208,10 @@ public class ControllerGazeTracker : MonoBehaviour
         RaycastHit hit;
         bool hasHit = false;
 
-        // Try XRRayInteractor's actual hit first (more accurate for Near-Far Interactor)
+        // Try XRRayInteractor's actual hit first (more accurate for Near-Far Interactor).
+        // Note: the XRRayInteractor uses its own layer mask — our non-content filter
+        // therefore lives in IdentifyContentTarget below, so wall hits are filtered out
+        // no matter which raycast path returned them.
         XRRayInteractor activeRay = rightRayInteractor ?? leftRayInteractor;
         if (activeRay != null && activeRay.TryGetCurrent3DRaycastHit(out hit))
         {
@@ -198,85 +224,122 @@ public class ControllerGazeTracker : MonoBehaviour
             if (showDebugRay)
             {
                 Debug.DrawRay(ray.origin, ray.direction * raycastDistance,
-                    !string.IsNullOrEmpty(currentTarget) ? Color.green : Color.yellow);
+                    !string.IsNullOrEmpty(currentContentTarget) ? Color.green : Color.yellow);
             }
             hasHit = Physics.Raycast(ray, out hit, raycastDistance, gazeLayerMask, QueryTriggerInteraction.Collide);
         }
 
+        // Classify: is the hit content (artifact/card) or something else (wall, agent, prop)?
+        string contentTargetName = "";
+        string rawTargetName = "";
         if (hasHit)
         {
-            // Hit something - reset miss timer
+            contentTargetName = IdentifyContentTarget(hit);   // "" when not content
+            rawTargetName = hit.collider.gameObject.name;     // always populated when we hit
+        }
+
+        // Always report the RAW target. External consumers (e.g. MuseumAgentController's
+        // "is the user looking at me" check) rely on this — even when the hit is the agent
+        // itself, which is non-content for engagement purposes.
+        currentTarget = rawTargetName;
+
+        bool hasContentHit = !string.IsNullOrEmpty(contentTargetName);
+
+        if (hasContentHit)
+        {
+            // Hit a content artifact — this is the only path that drives dwell/engagement.
             timeSinceLastHit = 0f;
+            timeOnNonContent = 0f;
 
-            // Identify the object
-            string targetName = IdentifyTarget(hit);
-
-            if (!string.IsNullOrEmpty(targetName))
+            if (contentTargetName == lastContentTarget)
             {
-                if (targetName == lastTarget)
-                {
-                    // Same target - accumulate dwell time
-                    currentDwellTime += Time.deltaTime;
-                    totalGazeDuration += Time.deltaTime;
+                // Same artifact — accumulate
+                currentDwellTime += Time.deltaTime;
+                totalGazeDuration += Time.deltaTime;
 
-                    // Track per-object gaze time
-                    if (!objectGazeTimes.ContainsKey(targetName))
-                        objectGazeTimes[targetName] = 0f;
-                    objectGazeTimes[targetName] += Time.deltaTime;
-                }
-                else
+                if (!objectGazeTimes.ContainsKey(contentTargetName))
+                    objectGazeTimes[contentTargetName] = 0f;
+                objectGazeTimes[contentTargetName] += Time.deltaTime;
+            }
+            else
+            {
+                // New artifact — start a new episode
+                if (showDebugLogs && !string.IsNullOrEmpty(lastContentTarget))
                 {
-                    // New target
-                    if (showDebugLogs && !string.IsNullOrEmpty(lastTarget))
+                    Debug.Log($"🎯 [ControllerGazeTracker] Content target changed: {lastContentTarget} ({currentDwellTime:F1}s) → {contentTargetName}");
+                }
+
+                lastContentTarget = contentTargetName;
+                currentDwellTime = Time.deltaTime;
+                gazeEventCount++;
+            }
+
+            currentContentTarget = contentTargetName;
+        }
+        else if (hasHit)
+        {
+            // Hit non-content (wall, agent, prop) — no dwell accumulation.
+            // Short glances across non-content are tolerated via nonContentGracePeriod;
+            // sustained off-artifact gaze then *decays* dwell rather than resetting it,
+            // so users who briefly look at decoration before returning to the artifact
+            // keep their episode, but users who wander off lose it.
+            timeSinceLastHit = 0f;      // we did hit something — just not content
+            timeOnNonContent += Time.deltaTime;
+
+            if (timeOnNonContent >= nonContentGracePeriod && currentDwellTime > 0f)
+            {
+                currentDwellTime = Mathf.Max(0f, currentDwellTime - Time.deltaTime * nonContentDecayMultiplier);
+
+                if (currentDwellTime <= 0.01f)
+                {
+                    if (!string.IsNullOrEmpty(currentContentTarget) && showDebugLogs)
                     {
-                        Debug.Log($"🎯 [ControllerGazeTracker] Target changed: {lastTarget} ({currentDwellTime:F1}s) → {targetName}");
+                        Debug.Log($"🎯 [ControllerGazeTracker] Content dwell decayed to 0 — gaze is on non-content");
                     }
-
-                    lastTarget = targetName;
-                    currentDwellTime = Time.deltaTime;
-                    gazeEventCount++;
+                    currentContentTarget = "";
+                    lastContentTarget = "";
+                    currentDwellTime = 0f;
                 }
-
-                currentTarget = targetName;
             }
         }
         else
         {
-            // No hit - grace period before clearing
+            // No hit at all — existing grace period before clearing.
             timeSinceLastHit += Time.deltaTime;
 
             if (timeSinceLastHit >= gazeResetGracePeriod)
             {
-                if (!string.IsNullOrEmpty(currentTarget) && showDebugLogs)
+                if (!string.IsNullOrEmpty(currentContentTarget) && showDebugLogs)
                 {
-                    Debug.Log($"🎯 [ControllerGazeTracker] Gaze ended: {currentTarget} (dwelled {currentDwellTime:F1}s)");
+                    Debug.Log($"🎯 [ControllerGazeTracker] Gaze ended: {currentContentTarget} (dwelled {currentDwellTime:F1}s)");
                 }
 
-                currentTarget = "";
+                currentContentTarget = "";
                 currentDwellTime = 0f;
-                lastTarget = "";
+                lastContentTarget = "";
+                timeOnNonContent = 0f;
             }
         }
     }
 
-    string IdentifyTarget(RaycastHit hit)
+    /// <summary>
+    /// Returns the artifact ID at the hit point when the hit is content
+    /// (InteractiveObject.name or HiddenCard.cardID), or "" when the hit is on
+    /// non-content geometry (walls, floors, decorations, the AI agent, etc.).
+    ///
+    /// This is the key thesis change: dwell on non-content no longer accumulates,
+    /// so the engagement signal reflects attention to museum content rather than
+    /// attention to the VR environment itself.
+    /// </summary>
+    string IdentifyContentTarget(RaycastHit hit)
     {
-        // Try to find InteractiveObject
         InteractiveObject io = hit.collider.GetComponentInParent<InteractiveObject>();
-        if (io != null)
-        {
-            return io.gameObject.name;
-        }
+        if (io != null) return io.gameObject.name;
 
-        // Try to find HiddenCard
         HiddenCard card = hit.collider.GetComponentInParent<HiddenCard>();
-        if (card != null)
-        {
-            return card.cardID;
-        }
+        if (card != null) return card.cardID;
 
-        // Generic object
-        return hit.collider.gameObject.name;
+        return "";
     }
 
     Transform GetActiveController()
@@ -313,7 +376,10 @@ public class ControllerGazeTracker : MonoBehaviour
     }
 
     /// <summary>
-    /// Get what controller is currently pointing at
+    /// Get the RAW target the controller is currently pointing at — including
+    /// walls, the AI agent, and decorations. Use this only when you need the
+    /// literal hit (e.g. "is the user pointing at the agent?"). For engagement-
+    /// related queries use GetCurrentContentTarget() instead.
     /// </summary>
     public string GetCurrentTarget()
     {
@@ -321,11 +387,30 @@ public class ControllerGazeTracker : MonoBehaviour
     }
 
     /// <summary>
-    /// Check if controller is pointing at specific object
+    /// Get the current CONTENT target (InteractiveObject name or HiddenCard ID),
+    /// or empty string when gaze is on non-content. This is the artifact-level
+    /// signal used by ArtifactEpisodeLogger and by engagement-consuming code.
+    /// </summary>
+    public string GetCurrentContentTarget()
+    {
+        return currentContentTarget;
+    }
+
+    /// <summary>
+    /// Check if controller is pointing at specific object (raw match — includes
+    /// non-content targets).
     /// </summary>
     public bool IsPointingAt(string objectId)
     {
         return currentTarget == objectId;
+    }
+
+    /// <summary>
+    /// Check if controller is currently pointing at the given content artifact.
+    /// </summary>
+    public bool IsGazingAtContent(string artifactId)
+    {
+        return currentContentTarget == artifactId;
     }
 
     /// <summary>
@@ -361,19 +446,24 @@ public class ControllerGazeTracker : MonoBehaviour
         if (!FirebaseLogger.HasSession)
             return;
 
-        // Only log if we're pointing at something
-        if (string.IsNullOrEmpty(currentTarget))
+        // Only log CONTENT gaze — wall/floor/agent hits are no longer recorded.
+        // This keeps the analysis dataset focused on artifact attention.
+        if (string.IsNullOrEmpty(currentContentTarget))
             return;
 
         try
         {
             var data = new Dictionary<string, object>
             {
-                { "target", currentTarget },
+                { "contentTarget", currentContentTarget },
+                { "rawTarget", currentTarget },
                 { "dwellTime", currentDwellTime },
                 { "isFocused", IsGazeFocused() },
                 { "totalGazeTime", totalGazeDuration },
-                { "gazeEventCount", gazeEventCount }
+                { "gazeEventCount", gazeEventCount },
+                { "phase", SessionPhaseManager.Instance != null
+                    ? SessionPhaseManager.Instance.GetPhase()
+                    : SessionPhaseManager.PHASE_MAIN }
             };
 
             string docId = FirebaseLogger.GenerateDocId("controller_gaze");
@@ -381,7 +471,7 @@ public class ControllerGazeTracker : MonoBehaviour
 
             if (showDebugLogs)
             {
-                Debug.Log($"📊 [ControllerGazeTracker] Logged: {currentTarget} ({currentDwellTime:F1}s, focused: {IsGazeFocused()})");
+                Debug.Log($"📊 [ControllerGazeTracker] Logged content gaze: {currentContentTarget} ({currentDwellTime:F1}s, focused: {IsGazeFocused()})");
             }
         }
         catch (System.Exception e)

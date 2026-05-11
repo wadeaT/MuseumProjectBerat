@@ -70,3 +70,14 @@ Assets/Firebase/Plugins/arm64/FirebaseCppApp-*.so
 Assets/Firebase/Plugins/arm64/FirebaseCppApp-*.bundle
 
 .plastic/
+
+# Unity build artifacts / tooling caches not covered above
+.utmp/
+FinalAPK/
+
+# Claude Code worktrees (tooling artifact, not source)
+Assets/Scripts/.claude/
+
+# Unity scene-recovery backups (auto-generated after editor crash —
+# captures Inspector state and has leaked API keys before)
+Assets/_Recovery/

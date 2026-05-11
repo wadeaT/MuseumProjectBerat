@@ -131,6 +131,18 @@ public class EngagementClassifier : MonoBehaviour
     [Tooltip("Grace period (seconds) after reading stops before movement gating kicks in")]
     public float readingGracePeriod = 3f;
 
+    [Header("Active Content Open (thesis: deliberate interaction signal)")]
+    [Tooltip("Seconds after a content close during which we still credit content engagement (decaying floor).")]
+    public float contentOpenGraceSeconds = 5f;
+
+    [Tooltip("Gaze-score floor while content is actively open — stronger than the reading floor because clicking is an intentional act.")]
+    [Range(0.5f, 1f)]
+    public float contentOpenGazeFloor = 0.85f;
+
+    [Tooltip("Seconds after a content close during which the reading signal is still considered 'verified'. Longer than contentOpenGraceSeconds because the cognitive tail of just-finished reading outlasts the gaze-floor window. Outside this window, ReadingBehaviorTracker reports are ignored to prevent phantom-reading inflation (see EvaluateReadingCriterion).")]
+    [Range(10f, 60f)]
+    public float verifiedReadingWindow = 30f;
+
     [Header("Debug")]
     public bool showDebugLogs = true;
     public bool showDetailedLogs = true;
@@ -180,6 +192,32 @@ public class EngagementClassifier : MonoBehaviour
 
     // UI Occlusion fix tracking
     private bool uiOcclusionCompensationApplied = false;
+
+    // Phantom-reading gate: true on frames where the tracker reported reading but
+    // we suppressed it because no recent verified content interaction backed it up.
+    // Surfaced in Firebase logs so we can audit how often the gate fires.
+    private bool readingSignalGated = false;
+
+    // Active content open tracking — set via RegisterActiveContentOpen/Close from
+    // InteractionManagerNearFar. A deliberate click/trigger is the strongest signal
+    // of cognitive content engagement the system has, so while it's active we force
+    // the gaze floor higher than the reading-based compensation does.
+    private bool activeContentOpen = false;
+    private float activeContentOpenedAt = -1f;
+    private float activeContentClosedAt = -1f;
+    private string activeContentArtifactId = "";
+
+    // Cumulative count of content-open events this session. Used by the agent
+    // controller to compute "opens during the post-intervention window" without
+    // needing per-event subscriptions.
+    private int totalContentOpens = 0;
+
+    // Thesis preparation: dual-axis scores. Computed as a decomposition of the
+    // same signals the combined score uses, so no external behaviour changes.
+    // Future work can consume these independently to split content engagement
+    // (artifact attention) from exploration engagement (room-scale movement).
+    private float contentEngagementScore = 0.5f;
+    private float explorationEngagementScore = 0.5f;
 
     // ============================================================================
     // UNITY LIFECYCLE
@@ -394,17 +432,55 @@ public class EngagementClassifier : MonoBehaviour
 
     void EvaluateReadingCriterion()
     {
+        readingSignalGated = false;
+
         if (ReadingBehaviorTracker.Instance != null)
         {
-            readingScore = ReadingBehaviorTracker.Instance.GetReadingEngagementScore();
-            readingEngaged = ReadingBehaviorTracker.Instance.IsReadingEngaged();
-            readingConfidence = ReadingBehaviorTracker.Instance.GetConfidence();
+            float rawReadingScore = ReadingBehaviorTracker.Instance.GetReadingEngagementScore();
+            bool rawReadingEngaged = ReadingBehaviorTracker.Instance.IsReadingEngaged();
+            float rawReadingConfidence = ReadingBehaviorTracker.Instance.GetConfidence();
+
+            // ─── PHANTOM-READING GATE ───
+            // ReadingBehaviorTracker can stay "engaged" for minutes after a brief
+            // or accidental content touch (or with no real content event at all,
+            // e.g. UI flicker from agent chatter). Without a recent verified
+            // content interaction we ignore the tracker entirely, because trusting
+            // it cascades through ApplyUIocclusionCompensation and the weighted
+            // score, locking the user at HighlyEngaged for whole sessions.
+            //
+            // Suppressing readingScore and readingConfidence (not just
+            // readingEngaged) is what kills the false-positive cascade:
+            //   - readingEngaged=false   → UI occlusion paths #2/#3 disarm
+            //   - readingScore=0         → 25% weighted contribution disappears
+            //   - readingConfidence=0    → effectivePhysicalWeight expands correctly
+            bool verifiedByContent = HasVerifiedRecentContentInteraction();
+
+            if (verifiedByContent)
+            {
+                readingScore = rawReadingScore;
+                readingEngaged = rawReadingEngaged;
+                readingConfidence = rawReadingConfidence;
+            }
+            else
+            {
+                readingScore = 0f;
+                readingEngaged = false;
+                readingConfidence = 0f;
+                // Telemetry: only flag a "gated frame" when the tracker actually
+                // reported something we threw away — silent frames aren't gated.
+                readingSignalGated = (rawReadingEngaged || rawReadingScore > 0f);
+
+                if (readingSignalGated && showDetailedLogs)
+                {
+                    Debug.Log($"[EngagementClassifier] 🚫 PHANTOM-READING GATE: tracker reported (engaged={rawReadingEngaged}, score={rawReadingScore:F2}, conf={rawReadingConfidence:F2}) but no verified content interaction within {verifiedReadingWindow}s — suppressed.");
+                }
+            }
 
             // Note: Removed the old readingScore floor boost (0.6).
             // The ReadingBehaviorTracker's EMA output is used as-is.
             // Artificially flooring the score inflated engagement.
 
-            // Track sustained reading duration
+            // Track sustained reading duration only on verified frames
             if (readingEngaged)
             {
                 readingEngagedDuration += updateInterval;
@@ -468,8 +544,15 @@ public class EngagementClassifier : MonoBehaviour
             }
         }
 
-        // Apply compensation if EITHER sustained reading OR strong reading evidence
-        bool shouldCompensate = sustainedReading || (hasReadingEvidence && readingConfidence > 0.7f);
+        // Active content-open is the strongest signal: an intentional click/trigger
+        // on an artifact. While the UI is open (or just closed, within grace), we
+        // apply a stronger floor than reading-based compensation.
+        bool contentOpenActive = IsContentEffectivelyOpen();
+
+        // Apply compensation if content is open OR sustained reading OR strong reading evidence
+        bool shouldCompensate = contentOpenActive
+            || sustainedReading
+            || (hasReadingEvidence && readingConfidence > 0.7f);
 
         if (!shouldCompensate)
         {
@@ -477,14 +560,14 @@ public class EngagementClassifier : MonoBehaviour
         }
 
         // =========================================================================
-        // COMPENSATION: User has reading evidence
+        // COMPENSATION: User has content-open or reading evidence
         // They ARE looking at content - just hitting UI layer instead of object
         // =========================================================================
 
         float originalGazeScore = gazeScore;
         bool originalGazeFocused = gazeFocused;
 
-        // If gaze isn't already focused, treat reading as "technically looking"
+        // If gaze isn't already focused, treat content-open/reading as "technically looking"
         if (!gazeFocused)
         {
             gazeFocused = true;
@@ -492,19 +575,21 @@ public class EngagementClassifier : MonoBehaviour
             uiOcclusionCompensationApplied = true;
         }
 
-        // Boost gazeScore to credit reading as partial gaze evidence.
-        // Capped at 0.7 (not 1.0) — reading is a proxy, not proof of
-        // focused gaze. This prevents automatic HighlyEngaged from
-        // reading alone when combined with high head/movement scores.
-        if (gazeScore < 0.7f)
+        // Select floor:
+        //   - Active content open → contentOpenGazeFloor (default 0.85) — intentional click is high signal
+        //   - Reading proxy only  → 0.7 — reading is a proxy, not proof of focused gaze
+        float floor = contentOpenActive ? contentOpenGazeFloor : 0.7f;
+
+        if (gazeScore < floor)
         {
-            gazeScore = 0.7f;
+            gazeScore = floor;
             uiOcclusionCompensationApplied = true;
         }
 
         if (uiOcclusionCompensationApplied && showDetailedLogs)
         {
-            Debug.Log($"[EngagementClassifier] 👁️ UI OCCLUSION FIX: Reading evidence detected → gazeFocused: {originalGazeFocused}→{gazeFocused}, gazeScore: {originalGazeScore:F2}→{gazeScore:F2}");
+            string reason = contentOpenActive ? "CONTENT OPEN" : "READING";
+            Debug.Log($"[EngagementClassifier] 👁️ UI OCCLUSION FIX ({reason}): gazeFocused: {originalGazeFocused}→{gazeFocused}, gazeScore: {originalGazeScore:F2}→{gazeScore:F2} (floor={floor:F2})");
         }
     }
 
@@ -529,6 +614,24 @@ public class EngagementClassifier : MonoBehaviour
                             (readingScore * effectiveReadingWeight);
 
         rawEngagementScore = Mathf.Clamp01(rawEngagementScore);
+
+        // ─── Dual-axis decomposition (thesis structural preparation) ───
+        // Splits the same signals two ways so later analysis can distinguish
+        // content engagement (artifact focus) from exploration engagement
+        // (room-scale activity). NOT consumed by existing classification —
+        // downstream code still reads currentEngagementScore / currentEngagementLevel.
+        contentEngagementScore = Mathf.Clamp01(
+            (gazeScore * 0.5f) +
+            (readingScore * 0.4f) +
+            (IsContentEffectivelyOpen() ? 0.1f : 0f));
+
+        // Exploration proxy: inverse of stability signals (active head + body),
+        // plus hand activity which applies to both axes.
+        explorationEngagementScore = Mathf.Clamp01(
+            ((1f - headScore) * 0.35f) +
+            ((1f - movementScore) * 0.35f) +
+            (handScore * 0.2f) +
+            0.1f);
     }
 
     // ============================================================================
@@ -691,12 +794,18 @@ public class EngagementClassifier : MonoBehaviour
                 { "readingScore", readingScore },
                 { "readingConfidence", readingConfidence },
                 { "readingDuration", readingEngagedDuration },
+                { "readingVerified", HasVerifiedRecentContentInteraction() },
+                { "readingGated", readingSignalGated },
                 { "rawScore", rawEngagementScore },
                 { "smoothedScore", currentEngagementScore },
                 { "previousLevel", previousLevel.ToString() },
                 { "newLevel", newLevel.ToString() },
                 { "direction", direction },
-                { "gazeSource", ControllerGazeTracker.Instance != null ? "Controller" : "Head" }
+                { "gazeSource", ControllerGazeTracker.Instance != null ? "Controller" : "Head" },
+                { "phase", SessionPhaseManager.Instance != null ? SessionPhaseManager.Instance.GetPhase() : SessionPhaseManager.PHASE_MAIN },
+                { "contentOpenActive", IsContentEffectivelyOpen() },
+                { "contentEngagementScore", contentEngagementScore },
+                { "explorationEngagementScore", explorationEngagementScore }
             };
 
             await FirebaseLogger.LogSessionData("engagementStates", data, callerTag: "[EngagementClassifier]");
@@ -757,6 +866,94 @@ public class EngagementClassifier : MonoBehaviour
     public bool NeedsIntervention() => currentEngagementLevel <= EngagementLevel.Disengaged;
 
     public bool IsRecentlyReading() => readingEngaged || (Time.time - lastReadingTime < readingGracePeriod);
+
+    // ─── Active content-open API (called from InteractionManagerNearFar) ───
+
+    /// <summary>
+    /// Signal that the detail UI for an artifact is now open. This is the strongest
+    /// content-engagement evidence the classifier has — an intentional click/trigger.
+    /// While active, gazeScore is floored at contentOpenGazeFloor (default 0.85).
+    /// </summary>
+    public void RegisterActiveContentOpen(string artifactId)
+    {
+        activeContentOpen = true;
+        activeContentOpenedAt = Time.time;
+        activeContentArtifactId = artifactId ?? "";
+        totalContentOpens++;
+
+        if (showDebugLogs)
+            Debug.Log($"[EngagementClassifier] RegisterActiveContentOpen: {activeContentArtifactId} (total={totalContentOpens})");
+    }
+
+    /// <summary>
+    /// Signal that the detail UI has closed. A short grace (contentOpenGraceSeconds)
+    /// keeps the floor active so the classifier doesn't whiplash downward the instant
+    /// the panel dismisses. Tolerant of artifactId mismatches — we clear state either way.
+    /// </summary>
+    public void RegisterActiveContentClose(string artifactId)
+    {
+        if (!activeContentOpen) return;
+
+        activeContentOpen = false;
+        activeContentClosedAt = Time.time;
+
+        if (showDebugLogs)
+            Debug.Log($"[EngagementClassifier] RegisterActiveContentClose: {artifactId} (was {activeContentArtifactId})");
+    }
+
+    /// <summary>
+    /// True while content is open OR we're still inside the post-close grace window.
+    /// </summary>
+    public bool IsContentEffectivelyOpen()
+    {
+        if (activeContentOpen) return true;
+        if (activeContentClosedAt > 0f && (Time.time - activeContentClosedAt) < contentOpenGraceSeconds)
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Longer-grace cousin of IsContentEffectivelyOpen() used to validate the
+    /// reading signal. Returns true when the user either has an artifact panel
+    /// open OR closed one within `verifiedReadingWindow` seconds — long enough
+    /// to cover the cognitive tail of just-finished reading, but short enough
+    /// that a 0.69s accidental touch doesn't grant minutes of free engagement.
+    ///
+    /// Outside this window, EvaluateReadingCriterion suppresses everything
+    /// reported by ReadingBehaviorTracker, which kills the phantom-reading
+    /// cascade through ApplyUIocclusionCompensation and the weighted score.
+    /// </summary>
+    bool HasVerifiedRecentContentInteraction()
+    {
+        if (activeContentOpen) return true;
+        if (activeContentClosedAt > 0f && (Time.time - activeContentClosedAt) < verifiedReadingWindow)
+            return true;
+        return false;
+    }
+
+    /// <summary>Content-axis of the dual-axis decomposition (thesis preparation).</summary>
+    public float GetContentEngagementScore() => contentEngagementScore;
+
+    /// <summary>Exploration-axis of the dual-axis decomposition (thesis preparation).</summary>
+    public float GetExplorationEngagementScore() => explorationEngagementScore;
+
+    /// <summary>
+    /// Seconds since the user last opened an object/card detail panel. Returns
+    /// float.MaxValue when no content has been opened yet this session. Used by
+    /// the agent controller to avoid pestering a user who just engaged with content.
+    /// </summary>
+    public float GetTimeSinceLastContentOpen()
+    {
+        if (activeContentOpenedAt < 0f) return float.MaxValue;
+        return Time.time - activeContentOpenedAt;
+    }
+
+    /// <summary>
+    /// Cumulative number of content-open events this session. Used by
+    /// MuseumAgentController to compute opens-during-window deltas after each
+    /// intervention without adding per-event subscriptions.
+    /// </summary>
+    public int GetTotalContentOpens() => totalContentOpens;
 
     // Threshold getters for LLMAdaptiveContentManager
     public float GetHighlyEngagedThreshold() => highlyEngagedThreshold;
@@ -825,7 +1022,13 @@ public class EngagementClassifier : MonoBehaviour
                 { "recentlyReading", recentlyReading },
                 { "sustainedReading", sustainedReading },
                 { "readingDuration", readingEngagedDuration },
-                { "gazeSource", ControllerGazeTracker.Instance != null ? "Controller" : "Head" }
+                { "readingVerified", HasVerifiedRecentContentInteraction() },
+                { "readingGated", readingSignalGated },
+                { "gazeSource", ControllerGazeTracker.Instance != null ? "Controller" : "Head" },
+                { "phase", SessionPhaseManager.Instance != null ? SessionPhaseManager.Instance.GetPhase() : SessionPhaseManager.PHASE_MAIN },
+                { "contentOpenActive", IsContentEffectivelyOpen() },
+                { "contentEngagementScore", contentEngagementScore },
+                { "explorationEngagementScore", explorationEngagementScore }
             };
 
             await FirebaseLogger.LogSessionData("engagementStates", data, callerTag: "[EngagementClassifier]");

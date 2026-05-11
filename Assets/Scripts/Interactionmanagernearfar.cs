@@ -20,8 +20,13 @@ public class InteractionManagerNearFar : MonoBehaviour
     public XRBaseInteractor leftHandInteractor;
 
     [Header("Settings")]
-    public float interactionDistance = 10f;
+    [Tooltip("Max ray distance for custom examine/collect clicks. Keep tight (3–4m) so opens imply the user walked up to the object — preserves proximity as an engagement signal.")]
+    public float interactionDistance = 3.5f;
     public LayerMask interactableMask;
+
+    [Header("Intent Filter")]
+    [Tooltip("Seconds the user must steadily aim at a target before a trigger press is accepted. Filters out accidental click-throughs from quick ray sweeps.")]
+    public float minDwellTime = 0.5f;
 
     [Header("Debug")]
     public bool showDebugLogs = true;
@@ -29,6 +34,9 @@ public class InteractionManagerNearFar : MonoBehaviour
     // Currently targeted objects
     private InteractiveObject currentObjectTarget;
     private HiddenCard currentCardTarget;
+
+    // Dwell tracking — reset whenever the focused target changes.
+    private float targetAcquiredTime = -1f;
 
     // Input Actions
     private InputAction rightTriggerAction;
@@ -152,30 +160,62 @@ public class InteractionManagerNearFar : MonoBehaviour
 
     void UpdateCurrentTarget()
     {
+        // Remember what was highlighted last frame so we can diff and toggle highlight
+        // exactly once per change (not every frame). InteractiveObject / HiddenCard
+        // both no-op SetHighlight when the state doesn't change, but avoiding the
+        // call entirely keeps the common case free of material writes.
+        InteractiveObject previousObjectTarget = currentObjectTarget;
+        HiddenCard previousCardTarget = currentCardTarget;
+
         currentObjectTarget = null;
         currentCardTarget = null;
 
         // Use right hand as primary, left as fallback
         XRBaseInteractor activeInteractor = GetActiveInteractor();
-        if (activeInteractor == null) return;
-
-        // Check if it's a ray interactor (has raycast capability)
-        if (activeInteractor is XRRayInteractor rayInteractor)
+        if (activeInteractor != null)
         {
-            // Use XRRayInteractor's raycast
-            if (rayInteractor.TryGetCurrent3DRaycastHit(out RaycastHit hit))
+            // Check if it's a ray interactor (has raycast capability)
+            if (activeInteractor is XRRayInteractor rayInteractor)
             {
-                ProcessHit(hit);
+                if (rayInteractor.TryGetCurrent3DRaycastHit(out RaycastHit hit))
+                {
+                    ProcessHit(hit);
+                }
+            }
+            else
+            {
+                // Fallback: manual raycast from interactor position
+                Ray ray = new Ray(activeInteractor.transform.position, activeInteractor.transform.forward);
+                if (Physics.Raycast(ray, out RaycastHit hit, interactionDistance, interactableMask))
+                {
+                    ProcessHit(hit);
+                }
             }
         }
-        else
+
+        // Drive hover highlight on objects and cards. Both components have
+        // useControllerHighlighting=true by default, which makes their own Update
+        // loops early-return and expect this manager to toggle SetHighlight.
+        if (previousObjectTarget != currentObjectTarget)
         {
-            // Fallback: manual raycast from interactor position
-            Ray ray = new Ray(activeInteractor.transform.position, activeInteractor.transform.forward);
-            if (Physics.Raycast(ray, out RaycastHit hit, interactionDistance, interactableMask))
-            {
-                ProcessHit(hit);
-            }
+            if (previousObjectTarget != null) previousObjectTarget.SetHighlight(false);
+            if (currentObjectTarget != null) currentObjectTarget.SetHighlight(true);
+        }
+
+        if (previousCardTarget != currentCardTarget)
+        {
+            if (previousCardTarget != null) previousCardTarget.SetHighlight(false);
+            if (currentCardTarget != null) currentCardTarget.SetHighlight(true);
+        }
+
+        // Dwell timer: restarts every time the focused target swaps (including leaving to
+        // null). TryInteract later checks elapsed dwell against minDwellTime so a click
+        // only counts if the user has been aiming at that same target for long enough.
+        bool targetChanged = previousObjectTarget != currentObjectTarget || previousCardTarget != currentCardTarget;
+        if (targetChanged)
+        {
+            bool hasTargetNow = currentObjectTarget != null || currentCardTarget != null;
+            targetAcquiredTime = hasTargetNow ? Time.time : -1f;
         }
     }
 
@@ -220,15 +260,43 @@ public class InteractionManagerNearFar : MonoBehaviour
 
     public void TryInteract()
     {
+        // Intent gate — require a minimum steady dwell on the target before treating the
+        // trigger press as a deliberate interaction. Prevents sweep-clicks from inflating
+        // open counts and corrupting engagement signals.
+        if (targetAcquiredTime < 0f || Time.time - targetAcquiredTime < minDwellTime)
+        {
+            if (showDebugLogs)
+            {
+                float dwell = targetAcquiredTime < 0f ? 0f : Time.time - targetAcquiredTime;
+                Debug.Log($"[InteractionManager] Click ignored — dwell {dwell:F2}s < {minDwellTime:F2}s");
+            }
+            return;
+        }
+
         if (currentObjectTarget != null)
         {
             if (showDebugLogs) Debug.Log($"🎯 Interacting with: {currentObjectTarget.objectTitle}");
             currentObjectTarget.TriggerExamination();
+
+            // Thesis instrumentation: notify engagement + episode loggers that
+            // a content panel was opened by a deliberate click. Null-safe — both
+            // components are optional and may not exist in every scene build.
+            string objectId = currentObjectTarget.name;
+            if (EngagementClassifier.Instance != null)
+                EngagementClassifier.Instance.RegisterActiveContentOpen(objectId);
+            if (ArtifactEpisodeLogger.Instance != null)
+                ArtifactEpisodeLogger.Instance.RegisterContentOpen(objectId);
         }
         else if (currentCardTarget != null)
         {
             if (showDebugLogs) Debug.Log($"📜 Collecting card: {currentCardTarget.cardTitle}");
             currentCardTarget.TriggerCollection();
+
+            string cardId = !string.IsNullOrEmpty(currentCardTarget.cardID) ? currentCardTarget.cardID : currentCardTarget.name;
+            if (EngagementClassifier.Instance != null)
+                EngagementClassifier.Instance.RegisterActiveContentOpen(cardId);
+            if (ArtifactEpisodeLogger.Instance != null)
+                ArtifactEpisodeLogger.Instance.RegisterContentOpen(cardId);
         }
         else
         {
@@ -239,6 +307,15 @@ public class InteractionManagerNearFar : MonoBehaviour
     public bool HasTarget()
     {
         return currentObjectTarget != null || currentCardTarget != null;
+    }
+
+    void OnDisable()
+    {
+        // Clear any stuck highlight when the manager goes away. Without this, an
+        // object/card highlighted during the last frame before a scene change
+        // would remain glowing on return.
+        if (currentObjectTarget != null) currentObjectTarget.SetHighlight(false);
+        if (currentCardTarget != null) currentCardTarget.SetHighlight(false);
     }
 
     void OnDestroy()

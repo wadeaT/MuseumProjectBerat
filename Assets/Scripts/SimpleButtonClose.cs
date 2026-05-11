@@ -123,14 +123,46 @@ public class SimpleButtonCloseVR : MonoBehaviour
             }
             componentWithCloseMethod.SendMessage(closeMethodName, SendMessageOptions.DontRequireReceiver);
         }
-        // Option 2: Just deactivate the GameObject
+        // Option 2: If this panel is an ObjectInfo panel, route through CloseInfo() so the
+        // viewing timer, OnPanelClosed event, ReadingBehaviorTracker report, and
+        // EngagementClassifier active-content state ALL flush correctly.
+        // Without this, controller-button closes leave the timer running (→ inflated
+        // duration + false wasLikelyRead) and leave activeContentOpen stuck true
+        // (→ engagement classifier reads "still reading" until session end).
         else if (panelToClose != null)
         {
-            if (showDebugMessages)
+            ObjectInfoUI infoUI = panelToClose.GetComponent<ObjectInfoUI>()
+                                  ?? panelToClose.GetComponentInParent<ObjectInfoUI>(true)
+                                  ?? panelToClose.GetComponentInChildren<ObjectInfoUI>(true);
+
+            CardDiscoveryUI cardUI = panelToClose.GetComponent<CardDiscoveryUI>()
+                                     ?? panelToClose.GetComponentInParent<CardDiscoveryUI>(true)
+                                     ?? panelToClose.GetComponentInChildren<CardDiscoveryUI>(true);
+
+            if (infoUI != null && infoUI.IsShowing)
             {
-                Debug.Log("[SimpleButtonCloseVR] Deactivating: " + panelToClose.name);
+                if (showDebugMessages)
+                {
+                    Debug.Log("[SimpleButtonCloseVR] Routing through ObjectInfoUI.CloseInfo() to flush timer + engagement state");
+                }
+                infoUI.CloseInfo();
             }
-            panelToClose.SetActive(false);
+            else if (cardUI != null && cardUI.IsShowing)
+            {
+                if (showDebugMessages)
+                {
+                    Debug.Log("[SimpleButtonCloseVR] Routing through CardDiscoveryUI.CloseDiscovery() to flush timer + engagement state");
+                }
+                cardUI.CloseDiscovery();
+            }
+            else
+            {
+                if (showDebugMessages)
+                {
+                    Debug.Log("[SimpleButtonCloseVR] Deactivating: " + panelToClose.name);
+                }
+                panelToClose.SetActive(false);
+            }
         }
 
         // Also unpause game if needed

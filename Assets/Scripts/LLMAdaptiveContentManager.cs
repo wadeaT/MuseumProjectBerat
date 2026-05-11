@@ -239,12 +239,27 @@ public class LLMAdaptiveContentManager : MonoBehaviour
 
     void Start()
     {
-        if (showDebugLogs)
+        if (!showDebugLogs) return;
+
+        // Reflect the actual gate at content-request time so the startup log
+        // doesn't read "ADAPTATION ENABLED" while ShouldAdaptContent() is
+        // forcing the static baseline. The static gate is the dominant signal
+        // for the highlight-only study; per-level word counts and the
+        // engagement window only matter when the gate opens.
+        bool willAdapt = ExperimentConditionManager.Instance != null &&
+                         ExperimentConditionManager.Instance.ShouldAdaptContent();
+
+        if (willAdapt)
         {
-            Debug.Log("✅ [LLMAdaptiveContentManager] ADAPTATION STAGE initialized");
+            Debug.Log("✅ [LLMAdaptiveContentManager] ADAPTATION STAGE initialized (adaptive text ENABLED)");
             Debug.Log($"   Card words: {cardMinWords}-{cardMaxWords}, Object words: {objectMinWords}-{objectMaxWords}");
             Debug.Log($"   Smoothed adaptation: {(useSmoothedScore ? "ENABLED" : "DISABLED")}");
             Debug.Log($"   Engagement window: {(enableEngagementWindow ? $"ENABLED ({requestWindowSeconds}s)" : "DISABLED")}");
+        }
+        else
+        {
+            Debug.Log("📄 [LLMAdaptiveContentManager] Highlight-only study — adaptive text DISABLED, static baseline active");
+            Debug.Log($"   Static word count: card={cardMediumWords}, object={objectMediumWords} (per-level scaling, engagement window, fatigue/spike shifts are bypassed)");
         }
     }
 
@@ -404,16 +419,27 @@ public class LLMAdaptiveContentManager : MonoBehaviour
     /// </summary>
     public void GetAdaptiveContent(string itemId, string itemName, ContentType contentType, System.Action<string> callback)
     {
-        // Check if static condition (control group)
-        if (ExperimentConditionManager.Instance != null &&
-            ExperimentConditionManager.Instance.IsStaticCondition)
+        // ────────────────────────────────────────────────────────────────────
+        // STATIC-CONTENT GATE (current engagement-aware-highlighting study).
+        //
+        // Adaptive text length is a confound for the highlight-policy effect we
+        // are measuring — shorter text reduces cognitive load independently of
+        // when a highlight fires. Both Control and Adaptive groups must see the
+        // SAME baseline (medium-length) text for every artifact. This branch is
+        // taken whenever ShouldAdaptContent() returns false; under the current
+        // ExperimentConditionManager that's *always* in the highlight-only mode.
+        // The body below (engagement window, per-level word count, fatigue/spike
+        // shifts) is preserved verbatim so a future study can flip the gate back
+        // on without resurrecting deleted code.
+        // ────────────────────────────────────────────────────────────────────
+        if (ExperimentConditionManager.Instance == null ||
+            !ExperimentConditionManager.Instance.ShouldAdaptContent())
         {
-            // Static: Generate standard (medium) content
             int staticWords = contentType == ContentType.Card ? cardMediumWords : objectMediumWords;
 
             if (showDebugLogs)
             {
-                Debug.Log($"📄 [LLMAdaptiveContentManager] STATIC condition → {staticWords} words (no adaptation)");
+                Debug.Log($"📄 [LLMAdaptiveContentManager] Static baseline content (highlight-only study) → {staticWords} words");
             }
 
             StartCoroutine(GenerateLLMContent(

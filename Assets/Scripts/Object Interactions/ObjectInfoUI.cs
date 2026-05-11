@@ -35,6 +35,11 @@ public class ObjectInfoUI : MonoBehaviour
     public bool autoCloseAfterSeconds = false;
     public float autoCloseDelay = 5f;
 
+    [Tooltip("Panel starts at this scale and eases up to 1.0 while fading in — set 1.0 to disable the pop-in.")]
+    [Range(0.5f, 1f)] public float startScale = 0.88f;
+    [Tooltip("Child RectTransform that gets scaled for the pop-in. Leave empty to scale infoPanel itself.")]
+    public Transform scaleTarget;
+
     [Header("Reading Time Analysis")]
     [Tooltip("Average words per minute for reading speed estimation")]
     public float averageWordsPerMinute = 250f; // VR CALIBRATED: Increased from 200 for faster skimming
@@ -48,9 +53,19 @@ public class ObjectInfoUI : MonoBehaviour
     // Events for tracking (used by InteractiveObject and other listeners)
     public event Action<string, string, float, bool> OnPanelClosed; // (objectId, objectName, duration, wasLikelyRead)
 
+    // Fires the moment the panel finishes its fade-in. Subscribers (e.g.
+    // AgentAttentionDirector follow-through tracking) need the OPEN event,
+    // not just CLOSE — a participant who opens the highlighted object and
+    // is still reading when the follow-through window ends would otherwise
+    // be miscounted as "did not open" because the close event hasn't fired yet.
+    public event Action<string, string> OnPanelOpened; // (objectId, objectName)
+
     private CanvasGroup panelCanvasGroup;
     private bool isShowing = false;
     private Coroutine autoCloseCoroutine;
+    // Tracks an in-flight CloseInfoRoutine so a rapid re-open during the fade-out
+    // window can cancel it instead of getting silently eaten by the close completing.
+    private Coroutine closeRoutine;
 
     // Reading time tracking
     private float showStartTime = 0f;
@@ -86,6 +101,10 @@ public class ObjectInfoUI : MonoBehaviour
         {
             closeButton.onClick.AddListener(CloseInfo);
         }
+
+        // Default the scale target to the panel itself if the user didn't assign one.
+        if (scaleTarget == null && infoPanel != null)
+            scaleTarget = infoPanel.transform;
     }
 
     void Start()
@@ -109,6 +128,17 @@ public class ObjectInfoUI : MonoBehaviour
     /// </summary>
     public void ShowObjectInfo(string objectId, string title, string description, Sprite image = null)
     {
+        // ✨ Responsiveness: if a previous close is mid-fade, abort it. The close events
+        // (ReportReadingEvent, OnPanelClosed, RegisterActiveContentClose) already fired
+        // at the start of CloseInfoRoutine, so cancelling the coroutine here is safe —
+        // it just lets the new open take over instead of waiting for the fade-out to
+        // finish (which would otherwise eat the click and force a second press).
+        if (closeRoutine != null)
+        {
+            StopCoroutine(closeRoutine);
+            closeRoutine = null;
+        }
+
         if (isShowing)
         {
             UpdateContent(objectId, title, description, image);
@@ -149,17 +179,22 @@ public class ObjectInfoUI : MonoBehaviour
 
         infoPanel.SetActive(true);
 
-        if (panelCanvasGroup != null)
-        {
-            panelCanvasGroup.alpha = 0f;
-        }
+        // Fade in from whatever alpha we're currently at — usually 0 (panel was hidden),
+        // but on a cancelled-close re-open it might be mid-fade (e.g. 0.5). Continuing
+        // from there gives a smooth crossfade into the new content instead of a snap.
+        float startAlpha = panelCanvasGroup != null ? panelCanvasGroup.alpha : 0f;
 
-        yield return StartCoroutine(FadePanel(0f, 1f, fadeInDuration));
+        yield return StartCoroutine(FadePanel(startAlpha, 1f, fadeInDuration));
 
         if (showDebugLogs)
         {
             Debug.Log($"📖 [ObjectInfoUI] Panel opened: '{title}' ({currentWordCount} words, est. {estimatedReadTime:F1}s read time)");
         }
+
+        // Notify subscribers that the panel is fully visible. Critical for the
+        // AgentAttentionDirector's follow-through metric — see OnPanelOpened
+        // declaration for the full rationale.
+        OnPanelOpened?.Invoke(currentObjectId, currentObjectName);
 
         if (autoCloseAfterSeconds)
         {
@@ -221,7 +256,8 @@ public class ObjectInfoUI : MonoBehaviour
             autoCloseCoroutine = null;
         }
 
-        StartCoroutine(CloseInfoRoutine());
+        // Track the routine so ShowObjectInfo() can cancel it if a re-open lands during fade-out.
+        closeRoutine = StartCoroutine(CloseInfoRoutine());
     }
 
     IEnumerator CloseInfoRoutine()
@@ -246,18 +282,33 @@ public class ObjectInfoUI : MonoBehaviour
         // Fire event for external tracking (InteractiveObject, etc.)
         OnPanelClosed?.Invoke(currentObjectId, currentObjectName, viewDuration, wasLikelyRead);
 
-        // Fade out panel
-        yield return StartCoroutine(FadePanel(1f, 0f, fadeOutDuration));
+        // ✅ Pair with RegisterActiveContentOpen() so EngagementClassifier clears its
+        // activeContentOpen flag (and the contentOpenGazeFloor / phantom-reading gate).
+        // Without this the classifier kept reading "user is still inside a panel" for
+        // the rest of the session, which is exactly what produced the false
+        // HighlyEngaged reading at session end during deliberate disengagement.
+        if (EngagementClassifier.Instance != null)
+        {
+            EngagementClassifier.Instance.RegisterActiveContentClose(currentObjectId);
+        }
 
-        infoPanel.SetActive(false);
+        // ✨ Mark logically closed NOW (before the fade) so a re-open during the fade
+        // window goes through the fresh-open path instead of UpdateContent (which
+        // would otherwise fire a duplicate reading event for content we just reported).
+        // The fade still runs visually below; cancelling it mid-flight via closeRoutine
+        // is safe because all reporting/state mutation is already done.
         isShowing = false;
-
-        // Reset tracking variables
         currentObjectId = "";
         currentObjectName = "";
         currentContent = "";
         currentWordCount = 0;
         estimatedReadTime = 0f;
+
+        // Fade out panel (visual only — logical state already reset above)
+        yield return StartCoroutine(FadePanel(1f, 0f, fadeOutDuration));
+
+        if (infoPanel != null) infoPanel.SetActive(false);
+        closeRoutine = null;
     }
 
     IEnumerator AutoCloseRoutine()
@@ -272,6 +323,13 @@ public class ObjectInfoUI : MonoBehaviour
         if (panelCanvasGroup == null)
             yield break;
 
+        // Drive scale in lockstep with alpha: alpha 0 → startScale, alpha 1 → 1.0.
+        // Opening (0→1) grows from startScale to 1.0; closing (1→0) shrinks back.
+        float s0 = Mathf.Lerp(startScale, 1f, startAlpha);
+        float s1 = Mathf.Lerp(startScale, 1f, endAlpha);
+        if (scaleTarget != null)
+            scaleTarget.localScale = new Vector3(s0, s0, s0);
+
         float elapsed = 0f;
 
         while (elapsed < duration)
@@ -280,10 +338,17 @@ public class ObjectInfoUI : MonoBehaviour
             float t = elapsed / duration;
             t = Mathf.SmoothStep(0f, 1f, t);
             panelCanvasGroup.alpha = Mathf.Lerp(startAlpha, endAlpha, t);
+            if (scaleTarget != null)
+            {
+                float s = Mathf.Lerp(s0, s1, t);
+                scaleTarget.localScale = new Vector3(s, s, s);
+            }
             yield return null;
         }
 
         panelCanvasGroup.alpha = endAlpha;
+        if (scaleTarget != null)
+            scaleTarget.localScale = new Vector3(s1, s1, s1);
     }
 
     void Update()

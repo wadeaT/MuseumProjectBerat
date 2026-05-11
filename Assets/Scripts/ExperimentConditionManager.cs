@@ -1,11 +1,31 @@
 using UnityEngine;
 
 /// <summary>
-/// Manages experimental conditions for IUI 2026 research study
-/// Controls whether user gets STATIC (Group A) or ADAPTIVE (Group B) content
-/// 
-/// IMPORTANT FIX: Now collects tracking data for BOTH groups (for research comparison)
-/// Only the CONTENT ADAPTATION is disabled for Static group
+/// Manages experimental conditions for the user study.
+///
+/// CURRENT STUDY (2-group A/B — engagement-aware highlighting):
+///   The avatar / speech-bubble / GPT-guide / adaptive-text-length surfaces have
+///   been retired as confounds. The ONLY thing that differs between the two groups
+///   is the trigger policy for the visual artifact highlight:
+///
+///     odd  → Control       — "non_adaptive" / dumb timed highlight policy
+///     even → AdaptiveFull  — "adaptive" engagement-aware highlight policy
+///
+///   Both groups see:
+///     • the same museum content
+///     • the same eligible highlight objects
+///     • the same glow visual + same min/max highlight duration
+///     • the same gaze-to-dismiss behaviour
+///     • the same GLOBAL cooldown range, so cue frequency is comparable
+///     • NO avatar, NO speech bubble, NO GPT room comments, STATIC text only
+///
+///   Engagement is still tracked + logged in BOTH groups so we have comparable
+///   telemetry, but only the Adaptive group USES engagement to decide *when* to
+///   highlight.
+///
+/// Legacy enum values (NoAgent / StaticAgent / AdaptiveAgent) are kept so older
+/// scene references / data still compile, but no participant is ever assigned to
+/// them by this manager.
 /// </summary>
 public class ExperimentConditionManager : MonoBehaviour
 {
@@ -13,18 +33,58 @@ public class ExperimentConditionManager : MonoBehaviour
 
     [Header("Experimental Condition")]
     [Tooltip("Which condition is this participant in? (set automatically from login)")]
-    public ExperimentCondition condition = ExperimentCondition.Static;
+    public ExperimentCondition condition = ExperimentCondition.Control;
 
     [Header("Participant Info")]
     [Tooltip("Participant number (extracted from login code like P001, P002)")]
     public int participantNumber = 0;
 
+    [Header("Experiment Mode (HARD SWITCH)")]
+    [Tooltip("Master switch for the engagement-aware-highlight study. When true: avatar visuals OFF, speech bubble OFF, GPT room comments OFF, adaptive text length OFF. The two groups differ ONLY in highlight trigger policy. Leave true for the current study; flip to false only if the avatar surface is ever revived.")]
+    public bool experimentHighlightOnlyMode = true;
+
+    [Tooltip("Disables the avatar guide surface (speech bubble, GPT comments, intervention panel). Tied to experimentHighlightOnlyMode by default; exposed separately so future studies can mix-and-match.")]
+    public bool enableAvatarGuide = false;
+
     [Header("Debug")]
     public bool showDebugLogs = true;
 
-    // Public accessors
-    public bool IsAdaptiveCondition => condition == ExperimentCondition.Adaptive;
-    public bool IsStaticCondition => condition == ExperimentCondition.Static;
+    // ── Public accessors ────────────────────────────────────────────────────────
+
+    /// <summary>True for the engagement-aware highlight policy (AdaptiveFull only).</summary>
+    public bool IsAdaptiveHighlightPolicy => condition == ExperimentCondition.AdaptiveFull;
+
+    /// <summary>True for the dumb / timed highlight policy (Control only).</summary>
+    public bool IsControlHighlightPolicy  => condition == ExperimentCondition.Control;
+
+    /// <summary>
+    /// In the new study, the perceptual highlight surface runs in BOTH groups —
+    /// only the trigger policy differs. The legacy "HasAgent" semantic
+    /// ("show the avatar / run the controller") collapses to false for both
+    /// groups, because the avatar is never visible. Old call sites that gate on
+    /// HasAgent to disable the avatar surface still get the right answer.
+    /// </summary>
+    public bool HasAgent => !experimentHighlightOnlyMode && condition == ExperimentCondition.AdaptiveFull;
+
+    /// <summary>
+    /// True when the engagement-aware highlight policy should drive
+    /// AgentAttentionDirector (i.e. AdaptiveFull, regardless of whether the
+    /// avatar is visible). Read by MuseumAgentController to decide whether to
+    /// keep its engagement-driven trigger loop alive.
+    /// </summary>
+    public bool ShouldRunAdaptiveHighlightLoop => IsAdaptiveHighlightPolicy;
+
+    /// <summary>
+    /// True when the dumb / timer-based highlight policy should drive
+    /// AgentAttentionDirector. Read by NonAdaptiveHighlightPolicy.
+    /// </summary>
+    public bool ShouldRunControlHighlightLoop => IsControlHighlightPolicy;
+
+    // Legacy compat — retired, kept so older code paths still resolve cleanly.
+    public bool HasAdaptiveAgent => false;
+    public bool HasStaticAgent   => false;
+    public bool IsAdaptiveCondition => IsAdaptiveHighlightPolicy;
+    public bool IsStaticCondition   => IsControlHighlightPolicy;
 
     private bool hasBeenConfigured = false;
 
@@ -41,10 +101,13 @@ public class ExperimentConditionManager : MonoBehaviour
             return;
         }
 
+        // Keep enableAvatarGuide locked to experimentHighlightOnlyMode so a designer
+        // who flips one in the Inspector doesn't end up with a half-on avatar by
+        // accident. The two flags exist as separate fields only for future flexibility.
+        if (experimentHighlightOnlyMode) enableAvatarGuide = false;
+
         if (showDebugLogs)
-        {
             Debug.Log("[ExperimentConditionManager] Waiting for participant login...");
-        }
     }
 
     void Update()
@@ -58,11 +121,10 @@ public class ExperimentConditionManager : MonoBehaviour
     }
 
     /// <summary>
-    /// Configure condition based on participant code from login
+    /// Configure condition based on participant code from login.
     /// </summary>
     public void ConfigureFromParticipantCode(string participantCode)
     {
-        // Extract number from participant code (e.g., "P001" → 1, "P015" → 15)
         participantNumber = ExtractParticipantNumber(participantCode);
 
         if (participantNumber == 0)
@@ -71,26 +133,25 @@ public class ExperimentConditionManager : MonoBehaviour
             return;
         }
 
-        // Auto-assign condition: odd = Static, even = Adaptive
         AssignConditionByParticipantNumber();
 
-        // Log condition
         if (showDebugLogs)
         {
+            string policy = IsAdaptiveHighlightPolicy ? "ADAPTIVE (engagement-aware)" : "CONTROL (timed)";
             Debug.Log($"╔═══════════════════════════════════════════╗");
             Debug.Log($"║  PARTICIPANT CODE: {participantCode}");
             Debug.Log($"║  PARTICIPANT NUMBER: {participantNumber}");
             Debug.Log($"║  EXPERIMENT CONDITION: {condition.ToString().ToUpper()}");
-            Debug.Log($"║  Content Adaptation: {(IsAdaptiveCondition ? "ENABLED" : "DISABLED")}");
+            Debug.Log($"║  HIGHLIGHT POLICY: {policy}");
+            Debug.Log($"║  Avatar Guide: {(enableAvatarGuide ? "ENABLED" : "DISABLED (highlight-only mode)")}");
+            Debug.Log($"║  Adaptive Text Length: DISABLED (static baseline for both groups)");
             Debug.Log($"║  Data Collection: ENABLED (both groups)");
             Debug.Log($"╚═══════════════════════════════════════════╝");
         }
 
-        // ✅ FIX: Keep ALL trackers enabled for BOTH groups (for research data)
-        // Only content adaptation behavior differs
+        // Engagement trackers stay on for both groups so we have comparable telemetry.
         ConfigureEngagementTracking();
 
-        // Log to Firebase
         LogConditionToFirebase();
     }
 
@@ -102,7 +163,6 @@ public class ExperimentConditionManager : MonoBehaviour
         if (string.IsNullOrEmpty(code))
             return 0;
 
-        // Remove any non-digit characters
         string digitsOnly = "";
         foreach (char c in code)
         {
@@ -110,46 +170,31 @@ public class ExperimentConditionManager : MonoBehaviour
                 digitsOnly += c;
         }
 
-        // Try to parse the number
-        if (int.TryParse(digitsOnly, out int number))
-        {
-            return number;
-        }
-
-        return 0;
+        return int.TryParse(digitsOnly, out int number) ? number : 0;
     }
 
     /// <summary>
-    /// Automatically assign condition: odd numbers = Static, even = Adaptive
-    /// This ensures balanced assignment across participants
+    /// 2-group assignment by participant number parity.
+    ///   odd  → Control       (non-adaptive timed highlight policy)
+    ///   even → AdaptiveFull  (engagement-aware highlight policy)
     /// </summary>
     void AssignConditionByParticipantNumber()
     {
-        if (participantNumber % 2 == 0)
-        {
-            condition = ExperimentCondition.Adaptive;
-        }
-        else
-        {
-            condition = ExperimentCondition.Static;
-        }
+        bool isEven = (participantNumber % 2) == 0;
+        condition = isEven ? ExperimentCondition.AdaptiveFull : ExperimentCondition.Control;
 
         if (showDebugLogs)
         {
-            Debug.Log($"[ExperimentConditionManager] Auto-assigned P{participantNumber:D3} to {condition} condition");
+            Debug.Log($"[ExperimentConditionManager] Auto-assigned P{participantNumber:D3} (parity={(isEven ? "even" : "odd")}) to {condition}");
         }
     }
 
     /// <summary>
-    /// ✅ FIXED: Enable engagement tracking for BOTH groups
-    /// This allows comparing engagement patterns between Control and Adaptive
-    /// Only content adaptation uses the IsAdaptiveCondition flag
+    /// Enable engagement tracking for BOTH groups so post-hoc analysis can compare
+    /// engagement signals across conditions.
     /// </summary>
     void ConfigureEngagementTracking()
     {
-        // ✅ ALWAYS enable trackers - they collect data for research analysis
-        // The LLMAdaptiveContentManager checks IsAdaptiveCondition before adapting content
-        
         if (HandProximityTracker.Instance != null)
         {
             HandProximityTracker.Instance.enabled = true;
@@ -173,19 +218,13 @@ public class ExperimentConditionManager : MonoBehaviour
 
         if (showDebugLogs)
         {
-            if (IsStaticCondition)
-            {
-                Debug.Log("[ExperimentConditionManager] 📊 Static: Tracking ON, Adaptation OFF");
-            }
-            else
-            {
-                Debug.Log("[ExperimentConditionManager] 🔄 Adaptive: Tracking ON, Adaptation ON");
-            }
+            string policy = IsAdaptiveHighlightPolicy ? "ADAPTIVE" : "CONTROL";
+            Debug.Log($"[ExperimentConditionManager] Tracking ON, HighlightPolicy={policy}, AvatarGuide={(enableAvatarGuide ? "ON" : "OFF")}");
         }
     }
 
     /// <summary>
-    /// Log which condition this participant is in to Firebase
+    /// Log which condition this participant is in to Firebase.
     /// </summary>
     async void LogConditionToFirebase()
     {
@@ -194,24 +233,30 @@ public class ExperimentConditionManager : MonoBehaviour
 
         try
         {
+            string highlightMode = IsAdaptiveHighlightPolicy ? "adaptive" : "non_adaptive";
+
             var data = new System.Collections.Generic.Dictionary<string, object>
             {
                 { "condition", condition.ToString() },
                 { "participantNumber", participantNumber },
-                { "adaptiveEnabled", IsAdaptiveCondition },
-                { "trackingEnabled", true }
+                { "highlightMode", highlightMode },
+                { "experimentHighlightOnlyMode", experimentHighlightOnlyMode },
+                { "avatarGuideEnabled", enableAvatarGuide },
+                { "adaptiveTextEnabled", false },
+                { "trackingEnabled", true },
+                { "experimentDesign", "engagementAwareHighlighting2groupAB" }
             };
 
             await FirebaseLogger.LogUserData("experimentInfo", data, "condition", "[ExperimentConditionManager]");
 
-            // Also update the root user document with groupAssignment for dashboard compatibility
             await FirebaseLogger.MergeUserRoot(new System.Collections.Generic.Dictionary<string, object>
             {
-                { "groupAssignment", IsStaticCondition ? "Control" : "Adaptive" }
+                { "groupAssignment", condition.ToString() },
+                { "highlightMode", highlightMode }
             }, "[ExperimentConditionManager]");
 
             if (showDebugLogs)
-                Debug.Log($"[ExperimentConditionManager] Logged condition to Firebase: {condition}");
+                Debug.Log($"[ExperimentConditionManager] Logged condition to Firebase: {condition} (highlightMode={highlightMode})");
         }
         catch (System.Exception e)
         {
@@ -220,20 +265,34 @@ public class ExperimentConditionManager : MonoBehaviour
     }
 
     /// <summary>
-    /// Check if content should adapt (only in Adaptive condition)
+    /// Adaptive content generation is DISABLED for the current study — both groups
+    /// must see identical baseline text so the highlight-policy effect isn't confounded
+    /// by reduced cognitive load from shorter adapted text. LLMAdaptiveContentManager
+    /// already serves the static medium-length string when this returns false.
     /// </summary>
     public bool ShouldAdaptContent()
     {
-        return IsAdaptiveCondition;
+        return false;
     }
 }
 
 /// <summary>
-/// Experimental conditions for the study
+/// Experimental conditions.
+///
+/// ACTIVE values (used by the current 2-group highlight-policy study):
+///   Control       — odd participants. Non-adaptive timed highlight policy.
+///   AdaptiveFull  — even participants. Engagement-aware highlight policy.
+///
+/// DEPRECATED values kept only so legacy data and AgentStaticBehavior still
+/// compile. The current ExperimentConditionManager never assigns these.
 /// </summary>
 public enum ExperimentCondition
 {
-    Static,    // Group A: No adaptation (control) - but still collects tracking data
-    Adaptive   // Group B: Real-time adaptation (experimental)
-}
+    Control,        // Active: odd participants
+    AdaptiveFull,   // Active: even participants
 
+    // ── Deprecated (3-condition design, retired) ──
+    NoAgent,
+    StaticAgent,
+    AdaptiveAgent
+}
